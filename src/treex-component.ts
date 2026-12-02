@@ -32,6 +32,8 @@ const THEME_KEY = Symbol.for("@earendil-works/pi-coding-agent:theme");
 const SHOW_SELECTOR_PATCH = Symbol.for("pi-treex:show-selector-patch");
 const ESCAPE_CODE = 27;
 const BELL_CODE = 7;
+const OSC133_PREFIX = `${String.fromCharCode(ESCAPE_CODE)}]133;`;
+const DETAIL_CACHE_MAX_ENTRIES = 64;
 
 function isCompactTerminal(rows) {
 	return rows < COMPACT_TERMINAL_HEIGHT;
@@ -90,12 +92,33 @@ function stripAnsi(text) {
 	return result;
 }
 
+function stripOsc133(line) {
+	if (!line.includes(OSC133_PREFIX)) return line;
+	let result = "";
+	for (let index = 0; index < line.length; ) {
+		if (line.startsWith(OSC133_PREFIX, index)) {
+			const ansiLength = getAnsiSequenceLength(line, index);
+			if (ansiLength) {
+				index += ansiLength;
+				continue;
+			}
+		}
+		result += line[index];
+		index++;
+	}
+	return result;
+}
+
 function hasVisibleText(line) {
 	return visibleWidth(stripAnsi(line).trim()) > 0;
 }
 
 function stringifyJson(value, spacing = 0) {
-	return JSON.stringify(value, null, spacing) ?? "";
+	try {
+		return JSON.stringify(value, null, spacing) ?? "";
+	} catch {
+		return String(value);
+	}
 }
 
 function formatCustomEntryData(data) {
@@ -107,6 +130,7 @@ function formatAgo(value, singular, plural = `${singular}S`) {
 }
 
 function formatRelativeTime(timestamp) {
+	if (timestamp == null) return "UNKNOWN TIME";
 	const then = new Date(timestamp).getTime();
 	if (!Number.isFinite(then)) return "UNKNOWN TIME";
 
@@ -169,14 +193,23 @@ function getStickyLeftState(treeList, width) {
 	}
 
 	let minVisibleDisplayIndent = Number.POSITIVE_INFINITY;
+	let hasConnectorAtMinIndent = false;
 	for (let index = startIndex; index < endIndex; index++) {
 		const flatNode = treeList.filteredNodes[index];
-		minVisibleDisplayIndent = Math.min(minVisibleDisplayIndent, getDisplayIndent(treeList, flatNode));
+		const displayIndent = getDisplayIndent(treeList, flatNode);
+		const showsConnector = Boolean(flatNode.showConnector && !flatNode.isVirtualRootChild);
+		if (displayIndent < minVisibleDisplayIndent) {
+			minVisibleDisplayIndent = displayIndent;
+			hasConnectorAtMinIndent = showsConnector;
+		} else if (displayIndent === minVisibleDisplayIndent && showsConnector) {
+			hasConnectorAtMinIndent = true;
+		}
 	}
 
 	// On phone-sized terminals, the cursor and path marker provide enough left-side
-	// structure without retaining a full three-cell indentation level.
-	const retainedIndent = width <= NARROW_TERMINAL_MAX_WIDTH ? 0 : 1;
+	// structure without retaining a full three-cell indentation level, unless a row
+	// at the minimum visible indent needs that level for its connector/fold marker.
+	const retainedIndent = width <= NARROW_TERMINAL_MAX_WIDTH && !hasConnectorAtMinIndent ? 0 : 1;
 	const stickyLeftShift = Math.max(0, minVisibleDisplayIndent - retainedIndent);
 
 	return {
@@ -210,20 +243,43 @@ function replaceCursorSlot(line, replacement) {
 	return `${line.slice(0, prefixLength)}${replacement}${line.slice(prefixLength + 2)}`;
 }
 
-function markCurrentLine(treeList, lines) {
-	if (!treeList.currentLeafId) return lines;
+function findFoldedCurrentIndex(treeList) {
+	if (treeList.foldedNodes.size === 0) return -1;
+
+	const parentById = new Map();
+	for (const flatNode of treeList.flatNodes) {
+		parentById.set(flatNode.node.entry.id, flatNode.node.entry.parentId ?? null);
+	}
+
+	let currentId = parentById.get(treeList.currentLeafId) ?? null;
+	let foldedAncestorId = null;
+	while (currentId !== null) {
+		if (treeList.foldedNodes.has(currentId)) {
+			foldedAncestorId = currentId;
+		}
+		currentId = parentById.get(currentId) ?? null;
+	}
+
+	if (!foldedAncestorId) return -1;
+	return treeList.filteredNodes.findIndex((node) => node.node.entry.id === foldedAncestorId);
+}
+
+function markCurrentLine(treeList, lines, width) {
+	if (!treeList.currentLeafId || width < 2) return lines;
 
 	const { startIndex, endIndex } = getVisibleWindow(treeList);
 	let currentIndex = treeList.filteredNodes.findIndex((node) => node.node.entry.id === treeList.currentLeafId);
 	if (currentIndex === -1) {
-		if (treeList.foldedNodes.size === 0) return lines;
-		currentIndex = treeList.findNearestVisibleIndex(treeList.currentLeafId);
+		currentIndex = findFoldedCurrentIndex(treeList);
 	}
 	if (currentIndex < startIndex || currentIndex >= endIndex) return lines;
 
+	const targetIndex = currentIndex - startIndex;
+	if (targetIndex < 0 || targetIndex >= lines.length) return lines;
+
 	const theme = getTheme();
 	const marker = `${theme.bold(theme.fg("accent", CURRENT_ROW_MARKER))} `;
-	lines[currentIndex - startIndex] = replaceCursorSlot(lines[currentIndex - startIndex], marker);
+	lines[targetIndex] = truncateToWidth(replaceCursorSlot(lines[targetIndex], marker), width, "");
 	return lines;
 }
 
@@ -282,8 +338,8 @@ function patchTreeListRender(treeList, terminal) {
 		if (isCompactTerminal(terminal.rows)) this.activePathIds = new Set();
 		try {
 			const lines = renderWithStickyLeft(this, width, originalRender);
-			lines.pop();
-			return markCurrentLine(this, lines);
+			if (lines.length > 0) lines.pop();
+			return markCurrentLine(this, lines, width);
 		} finally {
 			this.activePathIds = activePathIds;
 		}
@@ -369,6 +425,22 @@ function describeEntry(treeList, node) {
 				};
 			}
 
+			if (message.role === "system") {
+				const parts = [];
+				const content = extractDetailContent(treeList, message.content);
+				if (content) parts.push(content);
+				if (message.sections && typeof message.sections === "object") {
+					for (const [name, value] of Object.entries(message.sections)) {
+						const sectionText = normalizeDetail(value);
+						if (sectionText) parts.push(`[${name}]\n${sectionText}`);
+					}
+				}
+				return {
+					kind: "SYSTEM",
+					full: parts.join("\n\n") || "[system]",
+				};
+			}
+
 			return {
 				kind: String(message.role ?? "MESSAGE").toUpperCase(),
 				full: `[${message.role ?? "message"}]`,
@@ -409,7 +481,7 @@ function describeEntry(treeList, node) {
 			};
 
 		case "context_edit": {
-			if (entry.replacement === null) {
+			if (!entry.replacement) {
 				return { kind: "CONTEXT EDIT", full: `Omit from model context: ${entry.targetId}` };
 			}
 
@@ -417,7 +489,12 @@ function describeEntry(treeList, node) {
 				includeToolCalls: true,
 				verboseToolCalls: true,
 			});
-			return { kind: "CONTEXT EDIT", full: `Replace in model context: ${entry.targetId}\n\n${content}` };
+			return {
+				kind: "CONTEXT EDIT",
+				full: content
+					? `Replace in model context: ${entry.targetId}\n\n${content}`
+					: `Replace in model context: ${entry.targetId}`,
+			};
 		}
 
 		case "custom":
@@ -446,13 +523,15 @@ function describeEntry(treeList, node) {
 	}
 }
 
-function calculateTreeDetailLayout(terminalRows, detailExpanded, selectorChromeLines) {
+function calculateTreeDetailLayout(terminalRows, detailExpanded, selectorChromeLines, visibleTreeEntryCount) {
 	if (detailExpanded) {
 		const availableRows = Math.max(1, terminalRows - selectorChromeLines);
-		const treeRows = Math.min(
+		const maxTreeRows = Math.min(
 			EXPANDED_DETAIL_PREFERRED_TREE_ROWS,
 			Math.max(1, availableRows - EXPANDED_DETAIL_MIN_LINES),
 		);
+		const treeRows =
+			visibleTreeEntryCount == null ? maxTreeRows : Math.min(maxTreeRows, Math.max(1, visibleTreeEntryCount));
 		const detailBodyRows = Math.max(1, availableRows - treeRows - EXPANDED_DETAIL_CHROME_LINES);
 
 		return { treeRows, detailBodyRows };
@@ -589,6 +668,7 @@ function getCurrentDirection(treeList, selected) {
 
 	const currentFlatIndex = treeList.flatNodes.findIndex((node) => node.node.entry.id === treeList.currentLeafId);
 	const selectedFlatIndex = treeList.flatNodes.findIndex((node) => node.node.entry.id === selected.node.entry.id);
+	if (currentFlatIndex === -1 || selectedFlatIndex === -1) return null;
 	return currentFlatIndex < selectedFlatIndex ? "up" : "down";
 }
 
@@ -688,8 +768,12 @@ function formatFullDetailTitle(info) {
 	return titleParts.join(" · ");
 }
 
+function renderComponentLines(component, width) {
+	return component.render(width).map(stripOsc133);
+}
+
 function renderCompactComponentLines(component, width) {
-	return compactDetailLines(component.render(width));
+	return compactDetailLines(renderComponentLines(component, width));
 }
 
 function renderPlainTextLines(text, width) {
@@ -702,8 +786,20 @@ function renderCompactPlainTextLines(text, width) {
 
 function removeNativeTreeTrailingSpacer(lines) {
 	const result = [...lines];
-	result.splice(-2, 1);
+	if (result.length >= 2 && !hasVisibleText(result[result.length - 2])) {
+		result.splice(-2, 1);
+	}
 	return result;
+}
+
+function createSilentUi(ui) {
+	if (!ui || typeof ui !== "object") {
+		return { requestRender: () => {}, requestImmediateRender: () => {} };
+	}
+	return Object.create(ui, {
+		requestRender: { value: () => {} },
+		requestImmediateRender: { value: () => {} },
+	});
 }
 
 class ExpandedDetailPane {
@@ -711,6 +807,8 @@ class ExpandedDetailPane {
 		this.expanded = false;
 		this.scrollOffset = 0;
 		this.bodyHeight = DETAIL_BODY_LINES;
+		this.lastMaxOffset = 0;
+		this.hasRendered = false;
 	}
 
 	toggle() {
@@ -719,32 +817,47 @@ class ExpandedDetailPane {
 		} else {
 			this.expanded = true;
 			this.scrollOffset = 0;
+			this.lastMaxOffset = 0;
+			this.hasRendered = false;
 		}
 	}
 
 	collapse() {
 		this.expanded = false;
 		this.scrollOffset = 0;
+		this.lastMaxOffset = 0;
+		this.hasRendered = false;
 	}
 
 	handleInput(keyData) {
-		if (matchesKey(keyData, Key.escape) || matchesKey(keyData, Key.ctrl("c"))) {
+		const kb = getKeybindings();
+		if (
+			kb.matches(keyData, "tui.select.cancel") ||
+			matchesKey(keyData, Key.escape) ||
+			matchesKey(keyData, Key.ctrl("c"))
+		) {
 			this.collapse();
 			return;
 		}
-		if (matchesKey(keyData, Key.up)) {
-			this.scrollOffset = Math.max(0, this.scrollOffset - 1);
+		if (kb.matches(keyData, "tui.select.up") || matchesKey(keyData, Key.up)) {
+			const base = this.hasRendered ? Math.min(this.scrollOffset, this.lastMaxOffset) : this.scrollOffset;
+			this.scrollOffset = Math.max(0, base - 1);
 			return;
 		}
-		if (matchesKey(keyData, Key.down)) {
+		if (kb.matches(keyData, "tui.select.down") || matchesKey(keyData, Key.down)) {
 			this.scrollOffset++;
 			return;
 		}
-		if (matchesKey(keyData, Key.pageUp) || matchesKey(keyData, Key.left)) {
-			this.scrollOffset = Math.max(0, this.scrollOffset - this.bodyHeight);
+		if (kb.matches(keyData, "tui.select.pageUp") || matchesKey(keyData, Key.pageUp) || matchesKey(keyData, Key.left)) {
+			const base = this.hasRendered ? Math.min(this.scrollOffset, this.lastMaxOffset) : this.scrollOffset;
+			this.scrollOffset = Math.max(0, base - this.bodyHeight);
 			return;
 		}
-		if (matchesKey(keyData, Key.pageDown) || matchesKey(keyData, Key.right)) {
+		if (
+			kb.matches(keyData, "tui.select.pageDown") ||
+			matchesKey(keyData, Key.pageDown) ||
+			matchesKey(keyData, Key.right)
+		) {
 			this.scrollOffset += this.bodyHeight;
 			return;
 		}
@@ -753,11 +866,14 @@ class ExpandedDetailPane {
 			return;
 		}
 		if (matchesKey(keyData, Key.end)) {
-			this.scrollOffset = Number.POSITIVE_INFINITY;
+			this.scrollOffset = this.hasRendered ? this.lastMaxOffset : Number.POSITIVE_INFINITY;
 		}
 	}
 
 	renderEmpty(theme, width) {
+		this.hasRendered = true;
+		this.lastMaxOffset = 0;
+		this.scrollOffset = 0;
 		return [
 			fitLine(theme.fg("muted", "NO SELECTION"), width),
 			fitLine(theme.fg("border", "─".repeat(width)), width),
@@ -770,6 +886,8 @@ class ExpandedDetailPane {
 	render(theme, width, title, contentLines) {
 		const lines = contentLines.length ? contentLines : [theme.fg("muted", "(no text)")];
 		const maxOffset = Math.max(0, lines.length - this.bodyHeight);
+		this.hasRendered = true;
+		this.lastMaxOffset = maxOffset;
 		this.scrollOffset = Math.min(Math.max(0, this.scrollOffset), maxOffset);
 
 		const visibleLines = lines.slice(this.scrollOffset, this.scrollOffset + this.bodyHeight);
@@ -803,8 +921,30 @@ class DetailContentRenderer {
 	constructor(mode, treeList, components) {
 		this.mode = mode;
 		this.treeList = treeList;
-		this.tui = mode.ui;
+		this.silentUi = createSilentUi(mode.ui);
 		this.components = components;
+		this.cache = new Map();
+	}
+
+	invalidate() {
+		this.cache.clear();
+	}
+
+	getMarkdownTransformers() {
+		return this.mode.getMarkdownTransformers?.() ?? [];
+	}
+
+	getCachedLines(cacheKey, compute) {
+		const cached = this.cache.get(cacheKey);
+		if (cached) return cached;
+
+		const lines = compute();
+		if (this.cache.size >= DETAIL_CACHE_MAX_ENTRIES) {
+			const oldestKey = this.cache.keys().next().value;
+			if (oldestKey !== undefined) this.cache.delete(oldestKey);
+		}
+		this.cache.set(cacheKey, lines);
+		return lines;
 	}
 
 	createToolExecutionComponent(entry) {
@@ -814,9 +954,9 @@ class DetailContentRenderer {
 			message.toolName,
 			message.toolCallId,
 			toolCall?.arguments ?? {},
-			{ showImages: false },
+			{ showImages: false, outputPad: this.mode.outputPad },
 			this.mode.getRegisteredToolDefinition(message.toolName),
-			this.tui,
+			this.silentUi,
 			this.mode.sessionManager.getCwd(),
 		);
 	}
@@ -827,6 +967,9 @@ class DetailContentRenderer {
 			text,
 			this.mode.getMarkdownThemeWithSettings(),
 			this.mode.outputPad,
+			this.getMarkdownTransformers(),
+			entry.id,
+			entry.timestamp,
 		);
 	}
 
@@ -837,23 +980,36 @@ class DetailContentRenderer {
 			this.mode.getMarkdownThemeWithSettings(),
 			this.mode.hiddenThinkingLabel,
 			this.mode.outputPad,
+			this.getMarkdownTransformers(),
+			entry.id,
+			entry.timestamp,
 		);
 	}
 
 	renderBashExecutionLines(entry, width) {
 		const message = entry.message;
-		const component = new this.components.bashExecutionComponent(message.command, this.tui, message.excludeFromContext);
-		if (message.output) {
-			component.appendOutput(message.output);
-		}
-		component.setExpanded(true);
-		component.setComplete(
-			message.exitCode,
-			message.cancelled,
-			message.truncated ? { truncated: true } : undefined,
-			message.fullOutputPath,
+		const component = new this.components.bashExecutionComponent(
+			message.command,
+			this.silentUi,
+			message.excludeFromContext,
+			this.mode.outputPad,
 		);
-		return component.render(width);
+		try {
+			if (message.output) {
+				component.appendOutput(message.output);
+			}
+			component.setExpanded(true);
+			component.setComplete(
+				message.exitCode,
+				message.cancelled,
+				message.truncated ? { truncated: true } : undefined,
+				message.fullOutputPath,
+				message.fullOutputError,
+			);
+			return renderComponentLines(component, width);
+		} finally {
+			component.loader?.stop?.();
+		}
 	}
 
 	renderBashPreviewLines(entry, width) {
@@ -864,10 +1020,17 @@ class DetailContentRenderer {
 		return compactDetailLines(wrapTextWithAnsi(theme.fg("muted", text), width));
 	}
 
-	renderExpandableEntryLines(Component, message, width) {
-		const component = new Component(message, this.mode.getMarkdownThemeWithSettings());
+	renderExpandableEntryLines(Component, entry, width) {
+		const component = new Component(
+			entry,
+			this.mode.getMarkdownThemeWithSettings(),
+			this.mode.outputPad,
+			this.getMarkdownTransformers(),
+			entry.id,
+			entry.timestamp,
+		);
 		component.setExpanded(true);
-		return component.render(width);
+		return renderComponentLines(component, width);
 	}
 
 	renderCustomMessageLines(entry, width) {
@@ -876,9 +1039,13 @@ class DetailContentRenderer {
 			entry,
 			renderer,
 			this.mode.getMarkdownThemeWithSettings(),
+			this.mode.outputPad,
+			this.getMarkdownTransformers(),
+			entry.id,
+			entry.timestamp,
 		);
 		component.setExpanded(true);
-		return component.render(width);
+		return renderComponentLines(component, width);
 	}
 
 	renderToolLines(entry, width, result) {
@@ -887,64 +1054,79 @@ class DetailContentRenderer {
 		if (result) {
 			component.updateResult(result);
 		}
-		return component.render(width);
+		return renderComponentLines(component, width);
 	}
 
 	renderToolResultPreviewLines(entry, width) {
-		const callLines = compactDetailLines(this.renderToolLines(entry, width));
-		const fullLines = compactDetailLines(this.renderToolLines(entry, width, entry.message));
+		const component = this.createToolExecutionComponent(entry);
+		component.setExpanded(true);
+		const callLines = compactDetailLines(renderComponentLines(component, width));
+		component.updateResult(entry.message);
+		const fullLines = compactDetailLines(renderComponentLines(component, width));
 		const resultLines = removeSharedPrefix(callLines, fullLines);
 		return resultLines.length > 0 ? resultLines : fullLines;
 	}
 
 	renderPreview(entry, info, width) {
-		if (isToolResultEntry(entry)) {
-			return this.renderToolResultPreviewLines(entry, width);
-		}
-
-		if (entry.type === "message") {
-			switch (entry.message.role) {
-				case "user":
-					return renderCompactComponentLines(this.createUserMessageComponent(entry), width);
-				case "assistant":
-					return renderCompactComponentLines(this.createAssistantMessageComponent(entry), width);
-				case "bashExecution":
-					return this.renderBashPreviewLines(entry, width);
+		return this.getCachedLines(`preview:${width}:${entry.id}`, () => {
+			if (isToolResultEntry(entry)) {
+				return this.renderToolResultPreviewLines(entry, width);
 			}
-		}
 
-		return renderCompactPlainTextLines(info.full, width);
+			if (entry.type === "message") {
+				switch (entry.message.role) {
+					case "user": {
+						const lines = renderCompactComponentLines(this.createUserMessageComponent(entry), width);
+						return lines.length > 0 ? lines : renderCompactPlainTextLines(info.full, width);
+					}
+					case "assistant": {
+						const lines = renderCompactComponentLines(this.createAssistantMessageComponent(entry), width);
+						return lines.length > 0 ? lines : renderCompactPlainTextLines(info.full, width);
+					}
+					case "bashExecution":
+						return this.renderBashPreviewLines(entry, width);
+				}
+			}
+
+			return renderCompactPlainTextLines(info.full, width);
+		});
 	}
 
 	renderExpanded(entry, info, width) {
-		if (isToolResultEntry(entry)) {
-			return this.renderToolLines(entry, width, entry.message);
-		}
-
-		if (entry.type === "message") {
-			switch (entry.message.role) {
-				case "user":
-					return this.createUserMessageComponent(entry).render(width);
-				case "assistant":
-					return this.createAssistantMessageComponent(entry).render(width);
-				case "bashExecution":
-					return this.renderBashExecutionLines(entry, width);
+		return this.getCachedLines(`expanded:${width}:${entry.id}`, () => {
+			if (isToolResultEntry(entry)) {
+				return this.renderToolLines(entry, width, entry.message);
 			}
-		}
 
-		if (entry.type === "compaction") {
-			return this.renderExpandableEntryLines(this.components.compactionSummaryMessageComponent, entry, width);
-		}
+			if (entry.type === "message") {
+				switch (entry.message.role) {
+					case "user": {
+						const lines = renderComponentLines(this.createUserMessageComponent(entry), width);
+						return compactDetailLines(lines).length > 0 ? lines : renderPlainTextLines(info.full, width);
+					}
+					case "assistant": {
+						const lines = renderComponentLines(this.createAssistantMessageComponent(entry), width);
+						return compactDetailLines(lines).length > 0 ? lines : renderPlainTextLines(info.full, width);
+					}
+					case "bashExecution":
+						return this.renderBashExecutionLines(entry, width);
+				}
+			}
 
-		if (entry.type === "branch_summary") {
-			return this.renderExpandableEntryLines(this.components.branchSummaryMessageComponent, entry, width);
-		}
+			if (entry.type === "compaction") {
+				return this.renderExpandableEntryLines(this.components.compactionSummaryMessageComponent, entry, width);
+			}
 
-		if (entry.type === "custom_message") {
-			return this.renderCustomMessageLines(entry, width);
-		}
+			if (entry.type === "branch_summary") {
+				return this.renderExpandableEntryLines(this.components.branchSummaryMessageComponent, entry, width);
+			}
 
-		return renderPlainTextLines(info.full, width);
+			if (entry.type === "custom_message") {
+				return this.renderCustomMessageLines(entry, width);
+			}
+
+			return renderPlainTextLines(info.full, width);
+		});
 	}
 }
 
@@ -956,6 +1138,7 @@ class TreeXWrapper {
 		this.tui = mode.ui;
 		this.detailContent = new DetailContentRenderer(mode, this.treeList, nativeComponents);
 		this.expandedDetail = new ExpandedDetailPane();
+		this.contextUsageCache = new Map();
 		patchTreeListRender(this.treeList, this.tui.terminal);
 	}
 
@@ -970,7 +1153,10 @@ class TreeXWrapper {
 	renderCompactSelector(width) {
 		const theme = getTheme();
 		const query = this.treeList.getSearchQuery();
-		const filter = this.treeList.filterMode === "default" ? "[default]" : FILTER_LABELS[this.treeList.filterMode];
+		const filter =
+			this.treeList.filterMode === "default"
+				? "[default]"
+				: (FILTER_LABELS[this.treeList.filterMode] ?? `[${this.treeList.filterMode}]`);
 		const cycleKey = getKeybindings().getKeys("app.tree.filter.cycleForward")[0];
 		// An unbound action has no shortcut to advertise.
 		const cycleHint = cycleKey ? ` ${formatCompactKey(cycleKey)}` : "";
@@ -982,7 +1168,16 @@ class TreeXWrapper {
 		// Reuse native tree rows and label editing, without rendering Pi's header/help.
 		let treeLineCount = 0;
 		if (this.selector.labelInput) {
-			lines.push(...this.selector.labelInput.render(width));
+			const labelLines = this.selector.labelInput.render(width);
+			lines.push(...labelLines);
+			const chromeWithoutBody = lines.length - labelLines.length + 1;
+			const detailRows = this.expandedDetail.expanded
+				? this.expandedDetail.bodyHeight + EXPANDED_DETAIL_CHROME_LINES
+				: DETAIL_BODY_LINES;
+			const remainingRows = Math.max(0, this.tui.terminal.rows - chromeWithoutBody - detailRows - labelLines.length);
+			for (let index = 0; index < remainingRows; index++) {
+				lines.push("");
+			}
 		} else {
 			const treeLines = this.treeList.render(width);
 			// Pad short histories so the preview stays at the bottom of the screen.
@@ -1003,10 +1198,11 @@ class TreeXWrapper {
 			this.tui.terminal.rows,
 			this.expandedDetail.expanded,
 			selectorChromeLines,
+			this.treeList.filteredNodes.length,
 		);
 
 		this.expandedDetail.bodyHeight = detailBodyRows;
-		if (this.treeList.maxVisibleLines !== treeRows) {
+		if (!this.selector.labelInput && this.treeList.maxVisibleLines !== treeRows) {
 			this.treeList.maxVisibleLines = treeRows;
 			rendered = this.renderSelector(width);
 		}
@@ -1022,7 +1218,13 @@ class TreeXWrapper {
 		this.selector.focused = value;
 	}
 
+	get capturesViewportInput() {
+		return this.expandedDetail.expanded || Boolean(this.selector.capturesViewportInput);
+	}
+
 	invalidate() {
+		this.detailContent.invalidate();
+		this.contextUsageCache.clear();
 		this.selector.invalidate();
 	}
 
@@ -1051,9 +1253,18 @@ class TreeXWrapper {
 		return this.treeList.filteredNodes[this.treeList.selectedIndex] ?? null;
 	}
 
+	getContextUsageForEntry(entry) {
+		if (this.contextUsageCache.has(entry.id)) {
+			return this.contextUsageCache.get(entry.id);
+		}
+		const usage = getDetailContextUsage(this.mode.session, entry);
+		this.contextUsageCache.set(entry.id, usage);
+		return usage;
+	}
+
 	getDetailMetadata(theme, selected, info) {
 		const entry = selected.node.entry;
-		const contextUsage = getDetailContextUsage(this.mode.session, entry);
+		const contextUsage = this.getContextUsageForEntry(entry);
 		const treeParts = [
 			theme.fg("muted", `${this.treeList.selectedIndex + 1}/${this.treeList.filteredNodes.length}`),
 			...getTreeFilterParts(this.treeList, theme),
@@ -1108,7 +1319,7 @@ class TreeXWrapper {
 
 	render(width) {
 		const theme = getTheme();
-		const renderWidth = Math.max(20, width);
+		const renderWidth = Math.max(1, width);
 
 		const { lines, treeLineCount } = this.renderSelectorWithLayout(renderWidth);
 		if (!isCompactTerminal(this.tui.terminal.rows) && treeLineCount > 0) {
@@ -1116,7 +1327,9 @@ class TreeXWrapper {
 			if (stickyLeftDepth) {
 				// Native desktop chrome has a spacer before the tree and a border after it.
 				const firstTreeLineIndex = lines.length - treeLineCount - 1;
-				lines[firstTreeLineIndex - 1] = this.renderStickyLeftLine(theme, renderWidth, stickyLeftDepth);
+				if (firstTreeLineIndex > 0) {
+					lines[firstTreeLineIndex - 1] = this.renderStickyLeftLine(theme, renderWidth, stickyLeftDepth);
+				}
 			}
 		}
 
@@ -1129,7 +1342,8 @@ class TreeXWrapper {
 }
 
 function uninstallTreeXNativePatches(InteractiveMode) {
-	const proto = InteractiveMode.prototype;
+	const proto = InteractiveMode?.prototype;
+	if (!proto) return;
 	const patch = proto[SHOW_SELECTOR_PATCH];
 	if (!patch) return;
 
@@ -1140,7 +1354,10 @@ function uninstallTreeXNativePatches(InteractiveMode) {
 }
 
 export function installTreeXNativePatches(InteractiveMode, nativeComponents) {
-	const proto = InteractiveMode.prototype;
+	const proto = InteractiveMode?.prototype;
+	if (typeof proto?.showSelector !== "function") {
+		return () => {};
+	}
 	uninstallTreeXNativePatches(InteractiveMode);
 
 	const originalShowSelector = proto.showSelector;

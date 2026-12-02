@@ -1,19 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { InteractiveMode, estimateTokens } from "@earendil-works/pi-coding-agent";
-import { TuiMainScreen, getKeybindings, setKeybindings } from "@earendil-works/pi-tui";
-import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
-
 import {
 	AssistantMessageComponent,
 	BashExecutionComponent,
 	BranchSummaryMessageComponent,
 	CompactionSummaryMessageComponent,
 	CustomMessageComponent,
+	InteractiveMode,
 	ToolExecutionComponent,
+	TreeSelectorComponent,
 	UserMessageComponent,
-} from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/index.js";
-import { TreeSelectorComponent } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/tree-selector.js";
+	estimateTokens,
+} from "@earendil-works/pi-coding-agent";
+import { TuiMainScreen, getKeybindings, setKeybindings, visibleWidth } from "@earendil-works/pi-tui";
+import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
+
 import { installTreeXNativePatches } from "../src/treex-component.ts";
 import treexExtension from "../treex.ts";
 
@@ -491,6 +492,7 @@ test("compact layout reuses native label editing", () => {
 	selector.showLabelInput("branch-5", "existing label");
 	const nativeLabelLines = selector.labelInput.render(40);
 	const labelLines = mode.child.render(40);
+	assert.equal(labelLines.length, 20);
 	for (const line of nativeLabelLines) assert.ok(labelLines.includes(line));
 	selector.hideLabelInput();
 	assert.equal(mode.child.render(40).length, 20);
@@ -1070,4 +1072,338 @@ test("treex patches the public runtime with a Bun virtual executable path", (t) 
 
 	treexExtension(pi);
 	assert.notEqual(InteractiveMode.prototype.showSelector, before);
+});
+
+test("render never exceeds requested width even below 20 columns", () => {
+	for (const rows of [20, 40]) {
+		for (const width of [1, 10, 19]) {
+			const { mode } = renderWrappedTree({ rows });
+			const lines = mode.child.render(width);
+			for (const line of lines) {
+				assert.ok(visibleWidth(line) <= width, `width=${width} rows=${rows}: got ${visibleWidth(line)} for ${line}`);
+			}
+
+			mode.child.handleInput("\x12");
+			const expandedLines = mode.child.render(width);
+			for (const line of expandedLines) {
+				assert.ok(
+					visibleWidth(line) <= width,
+					`expanded width=${width} rows=${rows}: got ${visibleWidth(line)} for ${line}`,
+				);
+			}
+		}
+	}
+});
+
+test("rendering bash and tool details does not trigger requestRender loops", () => {
+	let requestRenderCalls = 0;
+	const { mode: bashMode } = renderWrappedTree({
+		tree: createBashExecutionTree(),
+		leafId: "bash-detail",
+		initialSelectedId: "bash-detail",
+		filterMode: "all",
+	});
+	bashMode.ui.requestRender = () => {
+		requestRenderCalls++;
+	};
+	bashMode.child.expandedDetail.expanded = true;
+	bashMode.child.render(80);
+	assert.equal(requestRenderCalls, 0);
+
+	const { mode: toolMode } = renderWrappedTree({
+		tree: createToolResultTree(),
+		leafId: "tool-result",
+		initialSelectedId: "tool-result",
+		filterMode: "all",
+	});
+	toolMode.getRegisteredToolDefinition = () => ({
+		renderCall: (_args, _theme, ctx) => {
+			ctx.invalidate();
+			return { render: () => ["custom call"] };
+		},
+		renderResult: () => ({ render: () => ["custom result"] }),
+	});
+	toolMode.ui.requestRender = () => {
+		requestRenderCalls++;
+	};
+	toolMode.child.render(80);
+	assert.equal(requestRenderCalls, 0);
+});
+
+test("capturesViewportInput tracks selector and expanded detail state for alt-screen mode", () => {
+	const { mode, selector } = renderWrappedTree({ rows: 40 });
+	const wrapper = mode.child;
+
+	assert.equal(wrapper.capturesViewportInput, true);
+
+	selector.showLabelInput("branch-5", "lbl");
+	assert.equal(wrapper.capturesViewportInput, false);
+
+	selector.hideLabelInput();
+	assert.equal(wrapper.capturesViewportInput, true);
+
+	wrapper.handleInput("\x12");
+	assert.equal(wrapper.capturesViewportInput, true);
+});
+
+test("folding an unrelated branch does not misplace the current marker when current is filtered out", () => {
+	const siblingChild = makeNode("sibling-child", "sibling", "sibling child message");
+	const sibling = makeNode("sibling", "root", "sibling branch", [siblingChild]);
+	const assistant = makeMessageNode("assistant-leaf", "root", {
+		role: "assistant",
+		content: [{ type: "text", text: "assistant leaf" }],
+	});
+	const root = makeNode("root", null, "root", [assistant, sibling]);
+
+	const { mode } = renderWrappedTree({
+		tree: [root],
+		leafId: "assistant-leaf",
+		filterMode: "user-only",
+	});
+	const treeList = mode.child.treeList;
+	treeList.foldedNodes.add("sibling");
+	treeList.applyFilter();
+
+	const lines = mode.child.render(80);
+	assert.ok(!lines.some((line) => line.startsWith("◆ ")));
+});
+
+test("narrow sticky-left retains one indent level when a visible row needs a branch connector or fold marker", () => {
+	const deepLeaf = makeNode("deep-leaf", "sub-a", "sub a leaf");
+	const subA = makeNode("sub-a", "branch-2", "sub branch a", [deepLeaf]);
+	const subB = makeNode("sub-b", "branch-2", "sub branch b");
+	const branch2 = makeNode("branch-2", "branch-1", "branch 2", [subA, subB]);
+	const branch1 = makeNode("branch-1", "branch-0", "branch 1", [branch2]);
+	const branch0 = makeNode("branch-0", "root", "branch 0", [branch1]);
+	const sibling = makeNode("sibling", "root", "root sibling");
+	const root = makeNode("root", null, "root", [branch0, sibling]);
+
+	const { mode } = renderWrappedTree({
+		tree: [root],
+		leafId: "sub-a",
+		initialSelectedId: "sub-a",
+		rows: 10,
+	});
+	const treeList = mode.child.treeList;
+	treeList.foldedNodes.add("sub-a");
+	treeList.applyFilter();
+
+	const narrowLines = mode.child.render(40);
+	const subALine = findLine(narrowLines, "sub branch a");
+	assert.ok(subALine);
+	assert.ok(subALine.includes("├⊞"), `expected connector + fold marker in: ${subALine}`);
+});
+
+test("missing currentLeafId omits current direction indicator", () => {
+	const { lines } = renderWrappedTree({
+		leafId: "non-existent-id",
+		initialSelectedId: "branch-5",
+	});
+	const detailHeader = findLine(lines, "DEPTH");
+	assert.ok(detailHeader);
+	assert.ok(!detailHeader.includes("CURRENT"));
+});
+
+test("tool-call-only assistant and image-only user messages fall back to extracted detail content", () => {
+	const toolCallOnlyAssistant = makeMessageNode("assistant-tc", "user-img", {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "README.md" } }],
+		stopReason: "toolUse",
+	});
+	const imageOnlyUser = makeMessageNode(
+		"user-img",
+		null,
+		{
+			role: "user",
+			content: [{ type: "image", data: "AAAA", mimeType: "image/png" }],
+		},
+		[toolCallOnlyAssistant],
+	);
+
+	const { mode: userMode, lines: userLines } = renderWrappedTree({
+		tree: [imageOnlyUser],
+		leafId: "assistant-tc",
+		initialSelectedId: "user-img",
+		filterMode: "all",
+	});
+	assert.ok(userLines.some((line) => line.includes("[image]")));
+	userMode.child.handleInput("\x12");
+	assert.ok(userMode.child.render(80).some((line) => line.includes("[image]")));
+
+	const { mode: assistantMode, lines: assistantLines } = renderWrappedTree({
+		tree: [imageOnlyUser],
+		leafId: "assistant-tc",
+		initialSelectedId: "assistant-tc",
+		filterMode: "all",
+	});
+	assert.ok(assistantLines.some((line) => line.includes("read")));
+	assert.ok(assistantLines.some((line) => line.includes("README.md")));
+	assistantMode.child.handleInput("\x12");
+	const expanded = assistantMode.child.render(80);
+	assert.ok(expanded.some((line) => line.includes("README.md")));
+});
+
+test("system message entries show sections and content in detail view", () => {
+	const systemNode = makeMessageNode("sys-1", null, {
+		role: "system",
+		content: "Base prompt",
+		sections: { rules: "Be concise" },
+	});
+	const { lines } = renderWrappedTree({
+		tree: [systemNode],
+		leafId: "sys-1",
+		initialSelectedId: "sys-1",
+		filterMode: "all",
+	});
+	assert.ok(findLine(lines, "SYSTEM"));
+	assert.ok(findLine(lines, "Base prompt"));
+	assert.ok(findLine(lines, "[rules]"));
+});
+
+test("detail pane strips OSC 133 prompt zone markers from user and assistant messages", () => {
+	const { lines: userLines } = renderWrappedTree({
+		tree: createAssistantDetailTree(),
+		leafId: "assistant-detail",
+		initialSelectedId: "user-root",
+	});
+	const { lines: assistantLines } = renderWrappedTree({
+		tree: createAssistantDetailTree(),
+		leafId: "assistant-detail",
+		initialSelectedId: "assistant-detail",
+	});
+	for (const line of [...userLines, ...assistantLines]) {
+		assert.ok(!line.includes("\x1b]133;"), `unexpected OSC 133 sequence in: ${JSON.stringify(line)}`);
+	}
+});
+
+test("expanded detail handles End followed by Up before render and respects keybindings", () => {
+	const longText = Array.from({ length: 40 }, (_, i) => `line-${i + 1}`).join("\n");
+	const tree = [
+		makeMessageNode("long-msg", null, {
+			role: "assistant",
+			content: [{ type: "text", text: longText }],
+			stopReason: "stop",
+		}),
+	];
+	const { mode } = renderWrappedTree({
+		tree,
+		leafId: "long-msg",
+		initialSelectedId: "long-msg",
+		rows: 20,
+	});
+	mode.child.handleInput("\x12");
+	mode.child.render(60);
+
+	// End then Up without an intervening render should move up by 1 line from bottom.
+	mode.child.handleInput("\x1b[F");
+	mode.child.handleInput("\x1b[A");
+	const afterEndUp = mode.child.render(60);
+	assert.ok(findLine(afterEndUp, "line-39"));
+	assert.ok(!findLine(afterEndUp, "line-40"));
+
+	// Expanded detail on a 1-node tree should reclaim unused tree rows for body lines.
+	assert.ok(mode.child.expandedDetail.bodyHeight > 10);
+
+	// Configured cancel key collapses expanded detail.
+	const previous = getKeybindings();
+	try {
+		setKeybindings(new KeybindingsManager({ "tui.select.cancel": "ctrl+q" }));
+		mode.child.handleInput("\x11");
+		assert.equal(mode.child.expandedDetail.expanded, false);
+	} finally {
+		setKeybindings(previous);
+	}
+});
+
+test("detail content and context usage caches avoid redundant work and reset on invalidate", () => {
+	let userConstructs = 0;
+	let getEntriesCalls = 0;
+
+	class CountingUserComponent {
+		constructor() {
+			userConstructs++;
+		}
+		render() {
+			return ["line 1", "line 2", "line 3", "line 4"];
+		}
+	}
+
+	const { mode } = renderWrappedTree({
+		nativeComponents: createNativeComponents({ userMessageComponent: CountingUserComponent }),
+		modelRuntime: { getModel: () => ({ contextWindow: 100000 }) },
+	});
+	const originalGetEntries = mode.sessionManager.getEntries;
+	mode.sessionManager.getEntries = () => {
+		getEntriesCalls++;
+		return originalGetEntries();
+	};
+
+	userConstructs = 0;
+	getEntriesCalls = 0;
+	mode.child.render(80);
+	mode.child.render(80);
+	assert.equal(userConstructs, 0);
+	assert.equal(getEntriesCalls, 0);
+
+	mode.child.invalidate();
+	mode.child.render(80);
+	assert.equal(userConstructs, 1);
+	assert.equal(getEntriesCalls, 1);
+});
+
+test("defensive handling for null timestamps, circular custom data, undefined context_edit replacement, and unknown host", () => {
+	const circular = { label: "loop" };
+	circular.self = circular;
+	const customNode = {
+		entry: {
+			id: "custom-circ",
+			parentId: null,
+			timestamp: null,
+			type: "custom",
+			customType: "circ",
+			data: circular,
+		},
+		children: [],
+	};
+	const editNode = {
+		entry: {
+			id: "edit-undef",
+			parentId: "custom-circ",
+			timestamp: null,
+			type: "context_edit",
+			targetId: "custom-circ",
+			replacement: undefined,
+		},
+		children: [],
+	};
+	customNode.children.push(editNode);
+
+	const { lines: customLines } = renderWrappedTree({
+		tree: [customNode],
+		leafId: "custom-circ",
+		initialSelectedId: "custom-circ",
+		filterMode: "all",
+	});
+	assert.ok(findLine(customLines, "UNKNOWN TIME"));
+	assert.ok(findLine(customLines, "[object Object]"));
+
+	const { lines: editLines } = renderWrappedTree({
+		tree: [customNode],
+		leafId: "edit-undef",
+		initialSelectedId: "edit-undef",
+		filterMode: "all",
+	});
+	assert.ok(findLine(editLines, "Omit from model context: custom-circ"));
+
+	// Unknown filter mode in compact mode falls back cleanly.
+	const { mode } = renderWrappedTree({ rows: 20 });
+	mode.child.treeList.filterMode = "future-mode";
+	const compactLines = mode.child.render(50);
+	assert.ok(findLine(compactLines, "[future-mode]"));
+	assert.ok(!compactLines.some((line) => line.includes("undefined")));
+
+	// Incompatible host returns a no-op unpatch safely.
+	const noopUnpatch = installTreeXNativePatches(class IncompatibleHost {}, createNativeComponents());
+	assert.equal(typeof noopUnpatch, "function");
+	noopUnpatch();
 });

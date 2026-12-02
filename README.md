@@ -91,7 +91,7 @@ devbox run -- npm test           # run the integration tests
 
 ## Notes
 
-- Requires pi 0.87.1 or newer; integration tests target 0.87.1.
+- Requires pi 0.87.1 or newer; integration tests target 1.7.0.
 - Native classes are imported through Pi's extension loader, so TreeX does not depend on the executable's filesystem layout.
 - TreeX patches the native `/tree` path, so built-in slash command and tree hotkey keep using pi's own navigation and summary flow.
 - TreeX relies on private interactive-mode internals, so upstream pi changes may require TreeX updates.

@@ -2,26 +2,27 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-02
+
 ### Added
 
-- Added a full-screen compact tree view below 40 terminal rows, adapting automatically as the phone keyboard opens or closes.
-- Added a single compact header with the active filter, its configured cycling shortcut, and a search hint. The search query appears on a separate line only while searching.
+- Added a full-screen compact tree view below 40 terminal rows with a single filter/search header, abbreviated `u:`/`a:` labels, and reduced chrome.
+- Added readable details for `system` message entries.
 
 ### Changed
 
-- Compact mode hides shortcut help, spacer rows, detail metadata, and outer top/bottom borders while keeping the three-line message preview and internal separators.
-- Compact tree rows use `u:` and `a:` role labels and omit active-path dots, retaining branch connectors and the selection/current-point marker gutter.
 - Shortened detail shortcuts to `^r full` and `Esc/^r collapse`.
+- Reclaimed unused tree rows in the expanded detail drawer, respected Pi keybindings while scrolling, and cached detail rendering and context usage per entry.
 
 ### Fixed
 
-- Kept tree keyboard input working on taller terminals and across compact/desktop resizes by separating the visual overlay from the focused selector.
+- Kept tree keyboard focus working across compact/desktop resizes and exposed `capturesViewportInput` for Pi 1.7.0 alt-screen `PageUp`/`PageDown` navigation.
+- Prevented infinite re-render loops when inspecting bash executions or custom tools, and stripped unmatched OSC 133 markers from detail output.
+- Fixed narrow renders (< 20 cols), preserved branch connectors and fold markers in narrow sticky-left view, padded compact label editing to full screen height, and fixed misplaced `◆`/current indicators and empty detail fallbacks.
 
 ### Development
 
-- Added real-TUI keyboard focus regression tests, verified against Pi 0.87.1 and 1.2.0.
-- Simplified compact rendering while reusing native tree navigation and label editing.
-- Added regression coverage for resizing, search, configured and unbound cycling shortcuts, role labels, path markers, label editing, and overlay cleanup.
+- Updated Pi dev dependencies and regression tests to 1.7.0, using public `@earendil-works/pi-coding-agent` component exports.
 
 ## 0.5.0 - 2026-09-24
 
